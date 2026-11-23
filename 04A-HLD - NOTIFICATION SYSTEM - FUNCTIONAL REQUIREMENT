@@ -757,7 +757,7 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
 2. SCHEDULED-NOTIFICATION 
 ---------------------------
 
-STEP 1: Upstream Service (e.g marketing-service) Notification Service ke /batch/schedule endpoint pe ek HTTP POST request bhejti hai.
+- Upstream Service (e.g marketing-service) Notification Service ke /batch/schedule endpoint pe ek HTTP POST request bhejti hai.
 
      POST /batch/schedule
      Headers:
@@ -774,32 +774,48 @@ STEP 1: Upstream Service (e.g marketing-service) Notification Service ke /batch/
       "deadline": "2026-11-12T10:00:00Z"       // Is time tak batch ki saari notifications intended users ko trigger ho jaani chahiye
      }
 
-     Upstream Service directly user_ids bhejne ke bajaye sirf segment_ids bhejti hai. Notification Service, segment_users table se corresponding
-     user_ids fetch karke recipients identify karti hai. Isse payload size chhota rehta hai aur upstream system par read timeout ka risk kam hota 
-     hai. Ye approach particularly useful hai jab millions of users ko notifications bhejni hon.
-
-
-
-STEP 2: API Ingress — Validate & Accept (Fast Path)
+- Upstream Service directly user_ids bhejne ke bajaye sirf segment_ids bhejti hai. Notification Service, shared segment_users table se corresponding user_ids fetch karke recipients identify karti hai. 
+  Isse payload size chhota rehta hai aur upstream system par read timeout ka risk avoid hota hai. Ye approach particularly useful hai jab millions of users ko notifications bhejni hon, kyunki itne saare
+  user_ids payload mein bhejne se payload size bahut bada ho sakta hai aur upstream service mein read timeout aa sakta hai.
 
 - Notification Service ke 3 instances deployed hain. Request kisi ek instance ke Campaign Controller → CampaignService tak pahunchti hai.
 
-- Steps :
+- Idempotency Check: Redis mein SET idem:campaign:diwali-2026-v1 NX EX 86400 execute hota hai. Key already exist karti hai toh duplicate request maan kar existing campaign_id ke saath 200 OK return hota hai;
+  otherwise processing continue hoti hai.
 
-  a) Idempotency Check
-     i)  Redis: SET idem:campaign:diwali-2026-v1 NX EX 86400
-    ii)  Key exists → duplicate request → existing campaign_id ke saath 200 OK return
-    iii) Key nahi hai → nayi request → continue
+- Basic Sanity Validation: Check hota hai ki saare segment_ids, segment_users table mein exist karte hain, unka cumulative user_count > 0 hai aur deadline > scheduled_at hai. Koi bhi validation fail hone par
+  400 Bad Request return hota hai.
 
-  b) Basic Sanity Validation (koi bhi fail → 400 Bad Request)
-     i) Saare segment_ids segment_users table me exist karte hain
-    ii) Saare segments ke user_count ka cumulative sum > 0
-   iii) deadline > scheduled_at
+- Persist Campaign: campaign table mein ek row insert hoti hai with status = CREATING. Iske baad Upstream Service ko immediately 202 Accepted return hota hai with { campaign_id: "diwali-2026", status: "CREATING" }.
 
-  c) Persist Campaign
-    i) campaign table me 1 row insert — status = CREATING
-   ii) Upstream Service ko turant 202 Accepted return: { campaign_id: "diwali-2026", status: "CREATING" }
+- Iske baad Campaign Inserter Worker execute hota hai. Ye ek background scheduler/job hai, jo configured interval (e.g. har 30 seconds) par run karta hai. Ye campaign table se CREATING status wala campaign pick karta
+  hai aur pick karte hi uska status PROCESSING mark kar deta hai. wala campaign pick karta hai aur pick karte hi uska status PROCESSING mark kar deta hai. Notification Service ke 3 instances deployed hain aur har 
+  instance par Campaign Inserter Worker run karta hai. Isliye multiple workers parallel mein different campaigns process kar sakte hain. However, ek worker ek time par sirf ek hi campaign pick aur process karta hai.
 
+- Campaign Inserter Worker campaign ke segment_ids parse karta hai aur har segment_id ke corresponding user_ids, segment_users table se fetch karta hai. Iske baad saare user_ids ki cumulative list banata hai aur use 
+  chhote chunks (e.g. 5,000 users per chunk) mein divide karta hai. Har chunk ke users ke liye scheduled_notifications table mein PENDING status ke saath entries insert karta hai.
+
+- Saare chunks successfully insert hone ke baad Campaign Inserter, campaign table mein campaign ka status READY update kar deta hai. Iska matlab hai ki campaign ke saare recipients successfully scheduled_notifications
+  table mein store ho chuke hain.
+
+- Iske baad Scheduled Notification Worker execute hota hai. Ye ek separate background scheduler/job hai, jo configured interval (e.g. har 1 minute) par run karta hai. Ye scheduled_notifications table se batch-wise
+  un rows ko pick karta hai jinka scheduled_at <= NOW() aur status = 'PENDING' hai. Rows pick karte hi unka status IN_PROGRESS mark kar deta hai. Iske baad har picked row ke liye business_events Kafka topic par event
+  publish karta hai. Event successfully publish hone ke baad corresponding row ka status IN_PROGRESS se QUEUED update kar deta hai. Iske baad notification ka flow normal event-driven notification flow ki tarah continue 
+  hota hai.
+
+   Topic: business_events    
+
+   Event: DIWALI_OFFER_ALERT        
+   {
+      event_id: "evt-123",
+      transCode: "1001",    
+      transType: "ORD",
+      channelId: "2",         
+      user_id: 101,
+      timestamp: "..."
+      ......
+      ...other placeholders   ← jo template me populate honge .
+   }      
 
 
 campaign table 
@@ -889,53 +905,8 @@ INDEX (status, scheduled_at)
 
 
 
-STEP 3: Background Workers — Per-User Rows Insert
-
-- Campaign Inserter Worker ek background scheduler/job hai, jo configured interval (e.g. har 30 seconds) par execute hota hai. Ye interval workload ke according configure
-  kiya ja sakta hai. Iska kaam hai campaign table se ek CREATING status wala campaign pick karna — pick karte hi uska status turant PROCESSING mark kar deta hai. Notification
-  Service ke 3 instances deployed hain aur har instance par Campaign Inserter Worker run karta hai. Isliye multiple workers parallel mein alag-alag campaigns process kar sakte
-  hain. However, ek worker ek time par sirf ek hi campaign pick aur process karta hai.
-
-- Uske baad worker campaign ke payload se segment_ids parse karta hai, har segment_id ke liye segment_users table se uske user_ids fetch karta hai, aur sabko mila
-  ke ek cumulative list bana leta hai. Ab is cumulative list ko chhote chunks me todta hai (jaise 5,000 per chunk), aur har chunk ke liye scheduled_notifications 
-  table mai entry banata hai with status as PENDING.
-
-- Saare chunks successfully insert hone ke baad worker campaign table me status = READY update kar deta hai — matlab campaign poori tarah scheduled_notifications
-  table me store ho gaya hai.
 
 
-
-STEP 4: Background Worker — Publoshs to busisness_veent topic
-
-- Ab ek alag worker har kuch minutes pe chalta hai (jaise 1 min — ye scheduler configuration pe depend karta hai). Ye scheduled_notifications table se certain no. of rows ko pick karta hai jinka scheduled_at
-  due ho gaya hai i.e scheduled_at <= NOW() and status PENDING hai, pick karte hi un rows ka status IN_PROGRESS SET karta hai iske baad har picked row ke liye ek event publish karta hai business_events topic me . 
-  Publish ke baad status ko IN_PROGRESS se QUEUED mark kar deta hai. 
-
-(3) Recovery job — ek alag job har 5 minute pe chalta hai, aur status = IN_PROGRESS AND picked_at < NOW() - 5 minutes wali rows ko PENDING pe reset kar deta hai — taaki scheduler crash hone pe stuck entries recover ho jaayein. Worker-level idempotency (Redis notification_id key) duplicate publish ko handle kar legi — agar pehla scheduler ne publish kiya lekin status QUEUED nahi hua, to recovery ke baad dobara publish hoga, aur worker duplicate detect karega.
-
-
-
-
-          Topic: business_events    
-
-          Event: ORDER_PLACED        
-          {
-            event_id: "evt-123",
-            transCode: "1001",        ← transaction code (mostly numerical, sometimes string)
-            transType: "ORD",         ← transaction type
-            channelId: "2",           ← kis upstream system ne event generate kiya (mobile banking / net banking etc)
-            user_id: 101,
-            order_id: "ORD-456",
-            amount: 5000,
-            timestamp: "..."
-            ......
-            ...other placeholders   ← jo template me populate honge (orderId, amount, name, etc.)
-          }      
-
-
-Ab ek scheduler har kuch ssmaya par chalega and wo check akr ege ki kya current time = scheduelrd_tme ke baraba rhaia ya phir current time scehdueled time se bada haia 
-rto wo Schedueld _notifcatieon table sen eratian amount of entries poick ak regea nd usska status makrk kar dega as QUEUED / Publsished....and publsihs akr 
-busisnes_ent topic mai iske baad ka pura flow as it is sams erahege as event direvrne flow ....
 
 
 
