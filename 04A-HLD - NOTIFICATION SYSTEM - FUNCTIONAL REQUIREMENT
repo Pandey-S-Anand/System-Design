@@ -788,15 +788,190 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
 
 - Persist Campaign: campaign table mein ek row insert hoti hai with status = CREATING. Iske baad Upstream Service ko immediately 202 Accepted return hota hai with { campaign_id: "diwali-2026", status: "CREATING" }.
 
-- Iske baad Campaign Inserter Worker execute hota hai. Ye ek background scheduler/job hai, jo configured interval (e.g. har 30 seconds) par run karta hai. Ye campaign table se CREATING status wala campaign pick karta
-  hai aur pick karte hi uska status PROCESSING mark kar deta hai. wala campaign pick karta hai aur pick karte hi uska status PROCESSING mark kar deta hai. Notification Service ke 3 instances deployed hain aur har 
-  instance par Campaign Inserter Worker run karta hai. Isliye multiple workers parallel mein different campaigns process kar sakte hain. However, ek worker ek time par sirf ek hi campaign pick aur process karta hai.
+- Iske baad Campaign Inserter Worker execute hota hai. Ye ek background job hai, jo configured interval (e.g. har 30 seconds) par run karta hai. Ye campaign table se CREATING status wala campaign pick karta hai aur
+  pick karte hi uska status PROCESSING mark kar deta hai. Notification Service ke 3 instances deployed hain aur har instance par ek Campaign Inserter Worker run karta hai. Isliye multiple workers parallel mein 
+  different campaigns process kar sakte hain. However, ek worker ek time par sirf ek hi campaign pick aur process karta hai.
 
-- Campaign Inserter Worker campaign ke segment_ids parse karta hai aur har segment_id ke corresponding user_ids, segment_users table se fetch karta hai. Iske baad saare user_ids ki cumulative list banata hai aur use 
-  chhote chunks (e.g. 5,000 users per chunk) mein divide karta hai. Har chunk ke users ke liye scheduled_notifications table mein PENDING status ke saath entries insert karta hai.
+  ## PROBLEM: Since Notification Service ke multiple instances deployed hain, possible hai ki do ya usse zyada instances ke Campaign Inserter Workers (Schedulers) same time par ek hi CREATING campaign pick kar lein. 
+              Isse dono workers same campaign process karenge — segment_ids fetch karenge, segment_users se user_ids resolve karenge aur scheduled_notifications mein entries insert karne ki koshish karenge. Although
+              UNIQUE constraint (campaign_id, user_id) duplicate entries insert hone se prevent kar dega, lekin redundant work hoga — 2x segment fetch, 2x user resolution aur 2x insert attempts. Saath hi, duplicate
+              insert attempts ke conflicts bhi handle karne padenge.
+  
+  ## SOLUTION – Atomic Claim: Aisi approach use karenge jisme ek time par sirf ek worker hi campaign claim aur process kar sake. Iske liye hum following query use karenge:
 
-- Saare chunks successfully insert hone ke baad Campaign Inserter, campaign table mein campaign ka status READY update kar deta hai. Iska matlab hai ki campaign ke saare recipients successfully scheduled_notifications
+   UPDATE campaigns
+   SET status = 'PROCESSING', processing_started_at = NOW(), picked_by = 'worker-instance-1'
+   WHERE campaign_id = (
+        SELECT campaign_id FROM campaigns
+        WHERE status = 'CREATING'
+        ORDER BY created_at ASC          -- oldest first (FIFO)
+        LIMIT 1
+        FOR UPDATE SKIP LOCKED            -- row-level exclusive lock
+   )
+   RETURNING *;
+
+   ## Execution flow:
+     Worker-1 pehle chala → row pe lock le liya → status PROCESSING set → 1 row returned → claim successful → process karta hai.
+     Worker-2 same query chalaya → SKIP LOCKED ne locked row ko skip kiya → next CREATING row pick karne ki koshish ki → agar koi available nahi → 0 rows return → kuch nahi karta, next tick pe check karega.
+
+
+- Campaign Inserter Worker campaign ke segment_ids parse karta hai aur har segment_id ke corresponding user_ids, segment_users table se fetch karta hai. Iske baad saare user_ids ki cumulative list banakar use
+  chhote chunks (e.g. 5,000 users per chunk) mein divide karta hai. Har chunk successfully insert hone ke baad worker campaign table mein last_heartbeat_at update karta hai, taaki agar worker processing ke beech
+  crash ho jaye, toh Recovery Job stale heartbeat detect karke campaign ko recover kar sake. Har chunk ke users ke liye scheduled_notifications table mein PENDING status ke saath entries insert hoti hain. Saare 
+  chunks successfully insert hone ke baad Campaign Inserter, campaign table mein campaign ka status READY update kar deta hai. Iska matlab hai ki campaign ke saare recipients successfully scheduled_notifications
   table mein store ho chuke hain.
+
+  Heartbeat vs Fixed Timeout: Hum fixed timeout approach use nahi karenge, kyunki agar koi campaign bahut bada hai (e.g. millions of users), toh use process karne mein naturally zyada time lag sakta hai.
+  Fixed timeout expire hone par ek healthy, actively processing campaign ko bhi galti se stuck maan kar CREATING reset kiya ja sakta hai, jisse woh dobara process hone lagega. Heartbeat mechanism se sirf
+  wahi campaigns recover hongi jinka heartbeat configured time (e.g. 5 minutes) se update nahi hua hai.
+
+
+  ## PROBLEM : Campaign Inserter Worker ne campaign ko CREATING → PROCESSING mark kiya, kuch rows scheduled_notifications me insert kiye, phir crash ho gaya (OOM, pod kill, node failure).
+               Campaign PROCESSING me stuck — koi doosra worker pick nahi karega.
+
+  ## SOLUTION: Is problem ko handle karne ke liye ek separate background Recovery Job hoga, jo periodically PROCESSING state wali campaigns ko detect karega heartbeat mechanism ke through ki worker abhi bhi
+               actively kaam kar raha hai ya nahi. Recovery Job sirf un campaigns ko stuck consider karega jinka last_heartbeat_at 5 minutes (ya phir koi aur number) se update nahi hua.
+
+  a) Agar retry_count < max_retries hai, toh campaign ko CREATING reset karega, retry_count increment karega aur processing_started_at, picked_by, last_heartbeat_at ko NULL karega.
+
+       UPDATE campaigns
+       SET status = 'CREATING', processing_started_at = NULL, picked_by = NULL, last_heartbeat_at = NULL, retry_count = retry_count + 1
+       WHERE status = 'PROCESSING'
+       AND last_heartbeat_at < NOW() - INTERVAL '5 minutes'  -- heartbeat stale
+       AND retry_count < max_retries;
+      
+  b) Agar max_retries exhaust ho jaate hain, toh campaign ko FAILED mark karega with reason MAX_RETRIES_EXHAUSTED. Manual Ops intervention required hogi.
+
+       UPDATE campaigns
+       SET status = 'FAILED', failure_reason = 'MAX_RETRIES_EXHAUSTED'
+       WHERE status = 'PROCESSING'
+       AND last_heartbeat_at < NOW() - INTERVAL '5 minutes'
+       AND retry_count >= max_retries;
+
+  Worker ne 10,000 rows scheduled_notifications me insert kiye, phir crash ho gaya. Recovery ke baad naya worker same segment_ids fetch karega, same user_ids resolve karega, aur same rows insert karne ki koshish karega.
+  UNIQUE constraint (campaign_id, user_id) duplicate rows insert nahi hone dega — but agar conflict handle nahi kiya, to insert statement fail ho jaayega (exception throw), aur program crash ho sakta hai. Isliye conflict
+  ko gracefully handle karna zaroori hai.
+
+  ## WORKER CODE FLOW :
+
+   
+   private static final int CHUNK_SIZE = 5000;
+
+    private final CampaignRepository campaignRepository;
+    private final SegmentUserRepository segmentUserRepository;
+    private final ScheduledNotificationBatchRepository batchRepository;
+
+    @Scheduled(fixedDelay = 30_000)
+    public void processCampaigns() {
+
+       // Atomic claim
+       Optional<Campaign> claimed = campaignRepository.claimOneCreating();
+
+       if (claimed.isEmpty()) return;
+
+       Campaign campaign = claimed.get();
+
+       try {
+          process(campaign);
+          campaignRepository.markReady(campaign.getCampaignId());
+       } catch (Exception ex) {
+          log.error("Campaign {} processing failed", campaign.getCampaignId(), ex);
+         // Recovery Job will handle this campaign
+       }
+   }
+
+   private void process(Campaign campaign) {
+     // Resolve segment_ids into user_ids
+     List<Long> allUserIds = resolveUserIds(campaign.getSegmentIds());
+
+     // Divide into chunks of 5000
+     List<List<Long>> chunks = Lists.partition(allUserIds, CHUNK_SIZE);
+
+     for (List<Long> chunk : chunks) {
+
+        List<ScheduledNotification> batch = chunk.stream()
+                .map(userId -> buildNotification(campaign, userId))
+                .toList();
+
+        // Batch insert with duplicate conflict handling
+        batchRepository.batchInsertIgnoreConflict(batch);
+
+        // Update heartbeat after successful chunk
+        campaignRepository.updateHeartbeat(campaign.getCampaignId());
+     }
+   }
+    
+
+
+  Approach 1: SQL-Level Conflict Handling (Recommended)
+
+     
+    @Repository
+    @RequiredArgsConstructor
+    public class ScheduledNotificationBatchRepository {
+
+        private final JdbcTemplate jdbcTemplate;
+
+        private static final String INSERT_SQL = """
+           INSERT INTO scheduled_notifications(campaign_id, user_id, trans_code, trans_type, channel_id, scheduled_at, status)
+           VALUES (?, ?, ?, ?, ?, ?, 'PENDING')
+           ON CONFLICT (campaign_id, user_id) DO NOTHING
+        """;
+
+
+        public void batchInsertIgnoreConflict(List<ScheduledNotification> notifications) {
+
+           if (notifications == null || notifications.isEmpty()) {
+               return;
+           }
+
+           jdbcTemplate.batchUpdate(INSERT_SQL, new BatchPreparedStatementSetter() {
+
+                @Override
+                public void setValues(PreparedStatement ps, int i) throws SQLException {
+
+                    ScheduledNotification n = notifications.get(i);
+
+                    ps.setString(1, n.getCampaignId());
+                    ps.setLong(2, n.getUserId());
+                    ps.setString(3, n.getTransCode());
+                    ps.setString(4, n.getTransType());
+                    ps.setString(5, n.getChannelId());
+                    ps.setTimestamp(6, Timestamp.valueOf(n.getScheduledAt()));
+                }
+
+                @Override
+                public int getBatchSize() {
+                    return notifications.size();
+                }
+            });
+         }
+     }
+
+
+
+
+  Approach 2: Application-Level Try-Catch (Not Recommended)
+
+
+    public void batchInsertIgnoreConflict(List<ScheduledNotification> batch) {
+       try {
+        scheduledNotificationRepository.saveAll(batch);
+        // Hibernate internally batch insert karta hai (batch_size config ke saath)
+       } catch (DataIntegrityViolationException ex) {
+        log.warn("Duplicate rows in chunk — retrying per-row");
+        // Chunk fail → per-row retry (slow)
+        for (ScheduledNotification n : batch) {
+            try {
+                scheduledNotificationRepository.save(n);
+            } catch (DataIntegrityViolationException ignored) {
+                // Duplicate — skip
+            }
+        }
+      }
+    }
+   
+
 
 - Iske baad Scheduled Notification Worker execute hota hai. Ye ek separate background scheduler/job hai, jo configured interval (e.g. har 1 minute) par run karta hai. Ye scheduled_notifications table se batch-wise
   un rows ko pick karta hai jinka scheduled_at <= NOW() aur status = 'PENDING' hai. Rows pick karte hi unka status IN_PROGRESS mark kar deta hai. Iske baad har picked row ke liye business_events Kafka topic par event
