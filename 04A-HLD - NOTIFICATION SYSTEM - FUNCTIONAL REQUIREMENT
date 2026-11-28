@@ -818,7 +818,7 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
 - Campaign Inserter Worker campaign ke segment_ids parse karta hai aur har segment_id ke corresponding user_ids, segment_users table se fetch karta hai. Iske baad saare user_ids ki cumulative list banakar use
   chhote chunks (e.g. 5,000 users per chunk) mein divide karta hai. Har chunk successfully insert hone ke baad worker campaign table mein last_heartbeat_at update karta hai, taaki agar worker processing ke beech
   crash ho jaye, toh Recovery Job stale heartbeat detect karke campaign ko recover kar sake. Har chunk ke users ke liye scheduled_notifications table mein PENDING status ke saath entries insert hoti hain. Saare 
-  chunks successfully insert hone ke baad Campaign Inserter, campaign table mein campaign ka status READY update kar deta hai. Iska matlab hai ki campaign ke saare recipients successfully scheduled_notifications
+  chunks successfully insert hone ke baad Campaign Inserter worker, campaign table mein campaign ka status READY update kar deta hai. Iska matlab hai ki campaign ke saare recipients successfully scheduled_notifications
   table mein store ho chuke hain.
 
   Heartbeat vs Fixed Timeout: Hum fixed timeout approach use nahi karenge, kyunki agar koi campaign bahut bada hai (e.g. millions of users), toh use process karne mein naturally zyada time lag sakta hai.
@@ -829,8 +829,9 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
   ## PROBLEM : Campaign Inserter Worker ne campaign ko CREATING → PROCESSING mark kiya, kuch rows scheduled_notifications me insert kiye, phir crash ho gaya (OOM, pod kill, node failure).
                Campaign PROCESSING me stuck — koi doosra worker pick nahi karega.
 
-  ## SOLUTION: Is problem ko handle karne ke liye ek separate background Recovery Job hoga, jo periodically PROCESSING state wali campaigns ko detect karega heartbeat mechanism ke through ki worker abhi bhi
-               actively kaam kar raha hai ya nahi. Recovery Job sirf un campaigns ko stuck consider karega jinka last_heartbeat_at 5 minutes (ya phir koi aur number) se update nahi hua.
+  ## SOLUTION: Is problem ko handle karne ke liye ek separate background Recovery Job hoga, jo periodically PROCESSING state wali campaigns ko monitor karega. Worker ke last_heartbeat_at ke basis par check kiya jayega 
+               ki woh abhi bhi actively process kar raha hai ya nahi. Jis campaign ka heartbeat configured interval (e.g. 5 minutes) se update nahi hua hoga, use stuck consider kiya jayega aur recovery process trigger
+               hoga.
 
   a) Agar retry_count < max_retries hai, toh campaign ko CREATING reset karega, retry_count increment karega aur processing_started_at, picked_by, last_heartbeat_at ko NULL karega.
 
@@ -852,10 +853,11 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
   UNIQUE constraint (campaign_id, user_id) duplicate rows insert nahi hone dega — but agar conflict handle nahi kiya, to insert statement fail ho jaayega (exception throw), aur program crash ho sakta hai. Isliye conflict
   ko gracefully handle karna zaroori hai.
 
+
   ## WORKER CODE FLOW :
 
    
-   private static final int CHUNK_SIZE = 5000;
+    private static final int CHUNK_SIZE = 5000;
 
     private final CampaignRepository campaignRepository;
     private final SegmentUserRepository segmentUserRepository;
@@ -954,21 +956,24 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
   Approach 2: Application-Level Try-Catch (Not Recommended)
 
 
-    public void batchInsertIgnoreConflict(List<ScheduledNotification> batch) {
-       try {
-        scheduledNotificationRepository.saveAll(batch);
-        // Hibernate internally batch insert karta hai (batch_size config ke saath)
-       } catch (DataIntegrityViolationException ex) {
-        log.warn("Duplicate rows in chunk — retrying per-row");
-        // Chunk fail → per-row retry (slow)
-        for (ScheduledNotification n : batch) {
-            try {
-                scheduledNotificationRepository.save(n);
-            } catch (DataIntegrityViolationException ignored) {
-                // Duplicate — skip
+    public void batchInsertIgnoreConflict(
+            List<ScheduledNotification> batch) {
+
+        try {
+            repository.saveAll(batch);
+
+        } catch (DataIntegrityViolationException ex) {
+
+            log.warn("Batch insert failed — retrying per-row");
+
+            for (ScheduledNotification n : batch) {
+                try {
+                    repository.save(n);
+                } catch (DataIntegrityViolationException ignored) {
+                    // Duplicate — skip
+                }
             }
         }
-      }
     }
    
 
@@ -990,7 +995,22 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
       timestamp: "..."
       ......
       ...other placeholders   ← jo template me populate honge .
-   }      
+   }     
+
+
+   ## PROBLEM : Notification Service ke 3 instances hain, aur har instance par Scheduled Notification Worker configured interval (e.g. har 1 min ) par run karta hai. Do instances ke workers same time par 
+                scheduled_notifications table se same rows pick kar sakte hain jinka scheduled_at <= NOW() aur status = 'PENDING' hai. Dono workers same rows ko IN_PROGRESS mark karenge, aur same rows ke 
+                liye duplicate Kafka events publish honge.
+
+Result: Same notification 2 baar Kafka me → worker-level idempotency (Redis idem:send:{notification_id}) duplicate notification user tak nahi jaane degi — but wasted work hoga: 2x DB query, 2x Kafka publish, 2x worker processing.
+
+Campaign Inserter Worker ne campaign ko CREATING → PROCESSING mark kiya, kuch rows scheduled_notifications me insert kiye, phir crash ho gaya (OOM, pod kill, node failure).
+               Campaign PROCESSING me stuck — koi doosra worker pick nahi karega.
+
+   ## SOLUTION: Is problem ko handle karne ke liye ek separate background Recovery Job hoga, jo periodically PROCESSING state wali campaigns ko monitor karega. Worker ke last_heartbeat_at ke basis par check kiya jayega 
+               ki woh abhi bhi actively process kar raha hai ya nahi. Jis campaign ka heartbeat configured interval (e.g. 5 minutes) se update nahi hua hoga, use stuck consider kiya jayega aur recovery process trigger
+               hoga.
+
 
 
 campaign table 
