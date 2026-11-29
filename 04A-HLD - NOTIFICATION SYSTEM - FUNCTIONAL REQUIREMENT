@@ -833,7 +833,7 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
                ki woh abhi bhi actively process kar raha hai ya nahi. Jis campaign ka heartbeat configured interval (e.g. 5 minutes) se update nahi hua hoga, use stuck consider kiya jayega aur recovery process trigger
                hoga.
 
-  a) Agar retry_count < max_retries hai, toh campaign ko CREATING reset karega, retry_count increment karega aur processing_started_at, picked_by, last_heartbeat_at ko NULL karega.
+    a) Agar retry_count < max_retries hai, toh campaign ko CREATING reset karega, retry_count increment karega aur processing_started_at, picked_by, last_heartbeat_at ko NULL karega.
 
        UPDATE campaigns
        SET status = 'CREATING', processing_started_at = NULL, picked_by = NULL, last_heartbeat_at = NULL, retry_count = retry_count + 1
@@ -841,7 +841,7 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
        AND last_heartbeat_at < NOW() - INTERVAL '5 minutes'  -- heartbeat stale
        AND retry_count < max_retries;
       
-  b) Agar max_retries exhaust ho jaate hain, toh campaign ko FAILED mark karega with reason MAX_RETRIES_EXHAUSTED. Manual Ops intervention required hogi.
+    b) Agar max_retries exhaust ho jaate hain, toh campaign ko FAILED mark karega with reason MAX_RETRIES_EXHAUSTED. Manual Ops intervention required hogi.
 
        UPDATE campaigns
        SET status = 'FAILED', failure_reason = 'MAX_RETRIES_EXHAUSTED'
@@ -849,13 +849,12 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
        AND last_heartbeat_at < NOW() - INTERVAL '5 minutes'
        AND retry_count >= max_retries;
 
-  Worker ne 10,000 rows scheduled_notifications me insert kiye, phir crash ho gaya. Recovery ke baad naya worker same segment_ids fetch karega, same user_ids resolve karega, aur same rows insert karne ki koshish karega.
-  UNIQUE constraint (campaign_id, user_id) duplicate rows insert nahi hone dega — but agar conflict handle nahi kiya, to insert statement fail ho jaayega (exception throw), aur program crash ho sakta hai. Isliye conflict
-  ko gracefully handle karna zaroori hai.
+    Worker ne 10,000 rows scheduled_notifications me insert kiye, phir crash ho gaya. Recovery ke baad naya worker same segment_ids fetch karega, same user_ids resolve karega, aur same rows insert karne ki koshish karega.
+    UNIQUE constraint (campaign_id, user_id) duplicate rows insert nahi hone dega — but agar conflict handle nahi kiya, to insert statement fail ho jaayega (exception throw), aur program crash ho sakta hai. Isliye conflict
+    ko gracefully handle karna zaroori hai.
 
 
   ## WORKER CODE FLOW :
-
    
     private static final int CHUNK_SIZE = 5000;
 
@@ -998,43 +997,97 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
    }     
 
 
-   ## PROBLEM : Notification Service ke 3 instances hain, aur har instance par Scheduled Notification Worker configured interval (e.g. har 1 min ) par run karta hai. Do instances ke workers same time par 
-                scheduled_notifications table se same rows pick kar sakte hain jinka scheduled_at <= NOW() aur status = 'PENDING' hai. Dono workers same rows ko IN_PROGRESS mark karenge, aur same rows ke 
-                liye duplicate Kafka events publish honge.
-
-Result: Same notification 2 baar Kafka me → worker-level idempotency (Redis idem:send:{notification_id}) duplicate notification user tak nahi jaane degi — but wasted work hoga: 2x DB query, 2x Kafka publish, 2x worker processing.
-
-Campaign Inserter Worker ne campaign ko CREATING → PROCESSING mark kiya, kuch rows scheduled_notifications me insert kiye, phir crash ho gaya (OOM, pod kill, node failure).
-               Campaign PROCESSING me stuck — koi doosra worker pick nahi karega.
-
-   ## SOLUTION: Is problem ko handle karne ke liye ek separate background Recovery Job hoga, jo periodically PROCESSING state wali campaigns ko monitor karega. Worker ke last_heartbeat_at ke basis par check kiya jayega 
-               ki woh abhi bhi actively process kar raha hai ya nahi. Jis campaign ka heartbeat configured interval (e.g. 5 minutes) se update nahi hua hoga, use stuck consider kiya jayega aur recovery process trigger
-               hoga.
+   ## PROBLEM 1 : Notification Service ke 3 instances hain, aur har instance par Scheduled Notification Worker configured interval (e.g. har 1 min ) par run karta hai. Do instances ke workers same time par 
+                  scheduled_notifications table se same rows pick kar sakte hain jinka scheduled_at <= NOW() aur status = 'PENDING' hai. Dono workers same rows ko IN_PROGRESS mark karenge, aur same rows ke 
+                  liye duplicate Kafka events publish hoga Although worker-level idempotency duplicate notification user tak nahi jaane degi — but wasted work hoga: 2x DB query, 2x Kafka publish, 2x worker processing.
 
 
+   ## SOLUTION – Is problem ko prevent karne ke liye Atomic Claim approach use karenge, jisme ek row ko ek time par sirf ek Scheduled Notification Worker hi claim kar sakega. Iske liye following query use karenge:
 
-campaign table 
+   UPDATE scheduled_notifications
+   SET status = 'IN_PROGRESS',
+    picked_at = NOW(),
+    picked_by = :workerId
+   WHERE id IN (
+     SELECT id FROM scheduled_notifications
+     WHERE status = 'PENDING' AND scheduled_at <= NOW()
+     ORDER BY scheduled_at ASC
+     LIMIT :batchSize
+     FOR UPDATE SKIP LOCKED
+   )
+   RETURNING *;
 
-┌──────────────┬───────────────────┬──────────────────────────────┬────────────┬─────────────────────┬─────────────┬──────────────────────┬────────────┬──────────────────────┐
-│ campaign_id  │ upstream_service  │ payload (JSONB)              │ status     │ created_at          │ retry_count │ processing_started_at│ picked_by  │ failure_reason       │
-├──────────────┼───────────────────┼──────────────────────────────┼────────────┼─────────────────────┼─────────────┼──────────────────────┼────────────┼──────────────────────┤
-│ diwali-2026  │ marketing-service │ {segment_ids:[...10],        │ READY      │ 2026-11-01 10:30:00 │ 0           │ 2026-11-01 10:30:15  │ worker-2   │ NULL                 │
-│              │                   │  transCode:"2001",           │            │                     │             │                      │            │                      │
-│              │                   │  transType:"MKTG",           │            │                     │             │                      │            │                      │
-│              │                   │  channelId:"1",              │            │                     │             │                      │            │                      │
-│              │                   │  scheduled_at:"...",         │            │                     │             │                      │            │                      │
-│              │                   │  deadline:"..."}             │            │                     │             │                      │            │                      │
-├──────────────┼───────────────────┼──────────────────────────────┼────────────┼─────────────────────┼─────────────┼──────────────────────┼────────────┼──────────────────────┤
-│ bank-emi-rem │ banking-service   │ {segment_ids:[seg-emi-1],    │ PROCESSING │ 2026-11-01 10:35:00 │ 1           │ 2026-11-01 10:35:20  │ worker-1   │ NULL                 │
-│              │                   │  transCode:"3001",           │            │                     │             │                      │            │                      │
-│              │                   │  transType:"EMI_REM",        │            │                     │             │                      │            │                      │
-│              │                   │  channelId:"1", ...}         │            │                     │             │                      │            │                      │
-├──────────────┼───────────────────┼──────────────────────────────┼────────────┼─────────────────────┼─────────────┼──────────────────────┼────────────┼──────────────────────┤
-│ new-year-mktg│ marketing-service │ {segment_ids:[seg-1],        │ CREATING   │ 2026-11-01 10:40:00 │ 0           │ NULL                 │ NULL       │ NULL                 │
-│              │                   │  transCode:"2001", ...}      │            │                     │             │                      │            │                      │
-├──────────────┼───────────────────┼──────────────────────────────┼────────────┼─────────────────────┼─────────────┼──────────────────────┼────────────┼──────────────────────┤
-│ offer-101    │ banking-service   │ {segment_ids:[seg-x], ...}   │ FAILED     │ 2026-11-01 09:00:00 │ 3           │ NULL                 │ NULL       │ SEGMENT_NOT_FOUND    │
-└──────────────┴───────────────────┴──────────────────────────────┴────────────┴─────────────────────┴─────────────┴──────────────────────┴────────────┴──────────────────────┘
+
+   ## Execution flow:
+     Worker-1: Sabse pehle execute hota hai aur 500 rows lock karke unka status IN_PROGRESS update karta hai. Ye 500 rows Worker-1 ko return hoti hain.
+     Worker-2: Same time par execute hota hai, lekin SKIP LOCKED ki wajah se Worker-1 ki locked rows skip kar deta hai aur next 500 available rows pick karta hai.
+               Agar koi rows available nahi hain, toh 0 rows return hongi.
+
+
+   ## PROBLEM 2 : Worker ne scheduled_notifications table mein row ka status PENDING se IN_PROGRESS update kiya, lekin uske baad crash ho gaya. Iske do possible scenarios hain:
+
+      SCENARIO 1: Kafka business_events topic par event successfully publish ho gaya, lekin row ka status IN_PROGRESS se QUEUED update karne se pehle worker crash ho gaya.
+
+      SCENARIO 2: Worker Kafka business_events topic par event publish karne se pehle hi crash ho gaya.
+
+    Dono cases me row IN_PROGRESS me stuck — koi doosra worker pick nahi karega, kyunki pick query sirf PENDING rows dekhti hai.
+
+   ## SOLUTION — Recovery Job pre-defined time par (e.g. har 5 min) un rows ko detect karta hai jo IN_PROGRESS me 5 min se zyada atki hain (picked_at < NOW() - INTERVAL '5 minutes'),
+                
+    a) Agar retry_count < max_retries hai, toh row ka status ko PENDING reset karega, retry_count increment karega aur picked_at, picked_by ko NULL reset karega.
+
+       UPDATE scheduled_notifications
+        SET status = 'PENDING',
+        picked_at = NULL,
+        picked_by = NULL,
+        retry_count = retry_count + 1,
+        last_failure_reason = 'RECOVERY_STUCK_IN_PROGRESS'
+      WHERE status = 'IN_PROGRESS'
+      AND picked_at < NOW() - INTERVAL '5 minutes'
+      AND retry_count < max_retries;
+
+
+    b) Agar max_retries exhaust ho jaate hain, toh row ko FAILED mark karega with reason MAX_RETRIES_EXHAUSTED. Manual Ops intervention required hogi.
+
+       UPDATE scheduled_notifications
+       SET status = 'FAILED',
+       last_failure_reason = 'MAX_RETRIES_EXHAUSTED',
+       updated_at = NOW()
+       WHERE status = 'IN_PROGRESS'
+       AND picked_at < NOW() - INTERVAL '5 minutes'
+       AND retry_count >= max_retries;
+
+
+     Ab naya worker in rows ko pick karega:
+
+        Scenario 1 (event publish ho gaya tha): Us Row ke liye event dobara publish hoga → duplicate Kafka event → worker-level Redis idempotency duplicate notification user tak nahi jaane degi ✅
+
+        Scenario 2 (event publish nahi hua tha): Row publish hogi → notification jaayegi ✅
+
+
+
+campaigns table
+
+┌──────────────┬───────────────────┬──────────────────────────────┬────────────┬─────────────────────┬─────────────┬──────────────────────┬──────────────────────┬────────────┬──────────────────────┐
+│ campaign_id  │ upstream_service  │ payload (JSONB)              │ status     │ created_at          │ retry_count │ processing_started_at│ last_heartbeat_at    │ picked_by  │ failure_reason       │
+├──────────────┼───────────────────┼──────────────────────────────┼────────────┼─────────────────────┼─────────────┼──────────────────────┼──────────────────────┼────────────┼──────────────────────┤
+│ diwali-2026  │ marketing-service │ {segment_ids:[...10],        │ READY      │ 2026-11-01 10:30:00 │ 0           │ 2026-11-01 10:30:15  │ 2026-11-01 10:35:00  │ worker-2   │ NULL                 │
+│              │                   │  transCode:"2001",           │            │                     │             │                      │                      │            │                      │
+│              │                   │  transType:"MKTG",           │            │                     │             │                      │                      │            │                      │
+│              │                   │  channelId:"1",              │            │                     │             │                      │                      │            │                      │
+│              │                   │  scheduled_at:"...",         │            │                     │             │                      │                      │            │                      │
+│              │                   │  deadline:"..."}             │            │                     │             │                      │                      │            │                      │
+├──────────────┼───────────────────┼──────────────────────────────┼────────────┼─────────────────────┼─────────────┼──────────────────────┼──────────────────────┼────────────┼──────────────────────┤
+│ bank-emi-rem │ banking-service   │ {segment_ids:[seg-emi-1],    │ PROCESSING │ 2026-11-01 10:35:00 │ 1           │ 2026-11-01 10:35:20  │ 2026-11-01 10:40:00  │ worker-1   │ NULL                 │
+│              │                   │  transCode:"3001",           │            │                     │             │                      │                      │            │                      │
+│              │                   │  transType:"EMI_REM",        │            │                     │             │                      │                      │            │                      │
+│              │                   │  channelId:"1", ...}         │            │                     │             │                      │                      │            │                      │
+├──────────────┼───────────────────┼──────────────────────────────┼────────────┼─────────────────────┼─────────────┼──────────────────────┼──────────────────────┼────────────┼──────────────────────┤
+│ new-year-mktg│ marketing-service │ {segment_ids:[seg-1],        │ CREATING   │ 2026-11-01 10:40:00 │ 0           │ NULL                 │ NULL                 │ NULL       │ NULL                 │
+│              │                   │  transCode:"2001", ...}      │            │                     │             │                      │                      │            │                      │
+├──────────────┼───────────────────┼──────────────────────────────┼────────────┼─────────────────────┼─────────────┼──────────────────────┼──────────────────────┼────────────┼──────────────────────┤
+│ offer-101    │ banking-service   │ {segment_ids:[seg-x], ...}   │ FAILED     │ 2026-11-01 09:00:00 │ 3           │ NULL                 │ NULL                 │ NULL       │ SEGMENT_NOT_FOUND    │
+└──────────────┴───────────────────┴──────────────────────────────┴────────────┴─────────────────────┴─────────────┴──────────────────────┴──────────────────────┴────────────┴──────────────────────┘
 
 ## Status Lifecycle :
 
@@ -1087,12 +1140,13 @@ UNIQUE (segment_id)
 
 
 scheduled_notifications
-┌────┬─────────────┬─────────┬───────────┬───────────┬────────────┬──────────────┬─────────┐
-│ id │ campaign_id │ user_id │ transCode │ transType │ channel_id │ scheduled_at │ status  │
-├────┼─────────────┼─────────┼───────────┼───────────┼────────────┼──────────────┼─────────┤
-│ 1  │ bank-diwali │ 101     │ 2001      │ MKTG      │ "1"        │ 2026-11-12   │ PENDING │
-│ 2  │ mktg-diwali │ 101     │ 2001      │ MKTG      │ "2"        │ 2026-11-12   │ PENDING │
-└────┴─────────────┴─────────┴───────────┴───────────┴────────────┴──────────────┴─────────┘
+
+┌────┬─────────────┬─────────┬───────────┬───────────┬────────────┬──────────────┬────────────┬────────────┬─────────────┬────────────┐
+│ id │ campaign_id │ user_id │ transCode │ transType │ channel_id │ scheduled_at │ status     │ picked_at  │ picked_by   │ retry_count│
+├────┼─────────────┼─────────┼───────────┼───────────┼────────────┼──────────────┼────────────┼────────────┼─────────────┼────────────┤
+│ 1  │ bank-diwali │ 101     │ 2001      │ MKTG      │ "1"        │ 2026-11-12   │ PENDING    │ NULL       │ NULL        │ 0          │
+│ 2  │ mktg-diwali │ 101     │ 2001      │ MKTG      │ "2"        │ 2026-11-12   │ PENDING    │ NULL       │ NULL        │ 0          │
+└────┴─────────────┴─────────┴───────────┴───────────┴────────────┴──────────────┴────────────┴────────────┴─────────────┴────────────┘
 
 UNIQUE (campaign_id, user_id)
 INDEX (status, scheduled_at)
