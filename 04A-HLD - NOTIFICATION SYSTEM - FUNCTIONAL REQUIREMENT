@@ -792,10 +792,10 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
   pick karte hi uska status PROCESSING mark kar deta hai. Notification Service ke 3 instances deployed hain aur har instance par ek Campaign Inserter Worker run karta hai. Isliye multiple workers parallel mein 
   different campaigns process kar sakte hain. However, ek worker ek time par sirf ek hi campaign pick aur process karta hai.
 
-  ## PROBLEM: Since Notification Service ke multiple instances deployed hain, possible hai ki do ya usse zyada instances ke Campaign Inserter Workers (Schedulers) same time par ek hi CREATING campaign pick kar lein. 
-              Isse dono workers same campaign process karenge — segment_ids fetch karenge, segment_users se user_ids resolve karenge aur scheduled_notifications mein entries insert karne ki koshish karenge. Although
-              UNIQUE constraint (campaign_id, user_id) duplicate entries insert hone se prevent kar dega, lekin redundant work hoga — 2x segment fetch, 2x user resolution aur 2x insert attempts. Saath hi, duplicate
-              insert attempts ke conflicts bhi handle karne padenge.
+  ## PROBLEM: Since Notification Service ke multiple instances deployed hain, possible hai ki do ya usse zyada instances ke Campaign Inserter Workers same time par ek hi CREATING campaign pick kar lein. Isse dono workers 
+              same campaign process karenge — segment_ids fetch karenge, segment_users se user_ids resolve karenge aur scheduled_notifications mein entries insert karne ki koshish karenge. Although UNIQUE constraint 
+              (campaign_id, user_id) duplicate entries insert hone se prevent kar dega, lekin redundant work hoga — 2x segment fetch, 2x user resolution aur 2x insert attempts. Saath hi, duplicate insert attempts ke 
+              conflicts bhi handle karne padenge.
   
   ## SOLUTION – Atomic Claim: Aisi approach use karenge jisme ek time par sirf ek worker hi campaign claim aur process kar sake. Iske liye hum following query use karenge:
 
@@ -877,7 +877,8 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
           campaignRepository.markReady(campaign.getCampaignId());
        } catch (Exception ex) {
           log.error("Campaign {} processing failed", campaign.getCampaignId(), ex);
-         // Recovery Job will handle this campaign
+          // Recovery Job will handle this campaign
+          campaignRepository.markFailed(campaign.getCampaignId(), ex.getMessage());
        }
    }
 
@@ -978,29 +979,11 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
 
 
 - Iske baad Scheduled Notification Worker execute hota hai. Ye ek separate background scheduler/job hai, jo configured interval (e.g. har 1 minute) par run karta hai. Ye scheduled_notifications table se batch-wise
-  un rows ko pick karta hai jinka scheduled_at <= NOW() aur status = 'PENDING' hai. Rows pick karte hi unka status IN_PROGRESS mark kar deta hai. Iske baad har picked row ke liye business_events Kafka topic par event
-  publish karta hai. Event successfully publish hone ke baad corresponding row ka status IN_PROGRESS se QUEUED update kar deta hai. Iske baad notification ka flow normal event-driven notification flow ki tarah continue 
-  hota hai.
+  un rows ko pick karta hai jinka scheduled_at <= NOW() aur status = 'PENDING' hai.
 
-   Topic: business_events    
-
-   Event: DIWALI_OFFER_ALERT        
-   {
-      event_id: "evt-123",
-      transCode: "1001",    
-      transType: "ORD",
-      channelId: "2",         
-      user_id: 101,
-      timestamp: "..."
-      ......
-      ...other placeholders   ← jo template me populate honge .
-   }     
-
-
-   ## PROBLEM 1 : Notification Service ke 3 instances hain, aur har instance par Scheduled Notification Worker configured interval (e.g. har 1 min ) par run karta hai. Do instances ke workers same time par 
-                  scheduled_notifications table se same rows pick kar sakte hain jinka scheduled_at <= NOW() aur status = 'PENDING' hai. Dono workers same rows ko IN_PROGRESS mark karenge, aur same rows ke 
-                  liye duplicate Kafka events publish hoga Although worker-level idempotency duplicate notification user tak nahi jaane degi — but wasted work hoga: 2x DB query, 2x Kafka publish, 2x worker processing.
-
+   ## PROBLEM : Notification Service ke 3 instances hain, aur har instance par Scheduled Notification Worker configured interval (e.g. har 1 min ) par run karta hai. Do instances ke workers same time par 
+                scheduled_notifications table se same rows pick kar sakte hain jinka scheduled_at <= NOW() aur status = 'PENDING' hai. Dono workers same rows ko IN_PROGRESS mark karenge, aur same rows ke 
+                liye duplicate Kafka events publish hoga Although worker-level idempotency duplicate notification user tak nahi jaane degi — but wasted work hoga: 2x DB query, 2x Kafka publish, 2x worker processing.
 
    ## SOLUTION – Is problem ko prevent karne ke liye Atomic Claim approach use karenge, jisme ek row ko ek time par sirf ek Scheduled Notification Worker hi claim kar sakega. Iske liye following query use karenge:
 
@@ -1024,15 +1007,38 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
                Agar koi rows available nahi hain, toh 0 rows return hongi.
 
 
-   ## PROBLEM 2 : Worker ne scheduled_notifications table mein row ka status PENDING se IN_PROGRESS update kiya, lekin uske baad crash ho gaya. Iske do possible scenarios hain:
+- Rows pick karte hi unka status IN_PROGRESS mark kar deta hai. Iske baad har picked row ke liye business_events Kafka topic par event publish karta hai. Event successfully publish hone ke baad corresponding row ka 
+  status IN_PROGRESS se QUEUED update kar deta hai. Iske baad notification ka flow normal event-driven notification flow ki tarah continue hota hai.
+
+   Topic: business_events    
+
+   Event: DIWALI_OFFER_ALERT        
+   {
+      event_id: "evt-123",
+      transCode: "1001",    
+      transType: "ORD",
+      channelId: "2",         
+      user_id: 101,
+      timestamp: "..."
+      ......
+      ...other placeholders   ← jo template me populate honge .
+   }     
+
+   ## NOTE : event_id koi randomly generated UUID nahi hai — ye scheduled_notifications row ke identifier se derive hota hai (jaise campaign_id + user_id combination, ya row ka id). Isliye agar Scheduled Notification
+             Worker Kafka me kisi row ke liye event publish karne ke baad crash ho jaye — QUEUED status update karne se pehle — to retry ke case me bhi same row ka same event_id generate hota hai, different event_id 
+             nahi. Is wajah se worker-level idempotency duplicate notification user tak nahi bhejti.
+
+
+   ## PROBLEM : Worker ne scheduled_notifications table mein row ka status PENDING se IN_PROGRESS update kiya, lekin uske baad crash ho gaya. Iske do possible scenarios hain:
 
       SCENARIO 1: Kafka business_events topic par event successfully publish ho gaya, lekin row ka status IN_PROGRESS se QUEUED update karne se pehle worker crash ho gaya.
 
       SCENARIO 2: Worker Kafka business_events topic par event publish karne se pehle hi crash ho gaya.
 
-    Dono cases me row IN_PROGRESS me stuck — koi doosra worker pick nahi karega, kyunki pick query sirf PENDING rows dekhti hai.
+    Dono cases me row IN_PROGRESS me stuck — koi doosra Scheduled Notification Worker pick nahi karega, kyunki pick query sirf PENDING rows dekhti hai.
 
-   ## SOLUTION — Recovery Job pre-defined time par (e.g. har 5 min) un rows ko detect karta hai jo IN_PROGRESS me 5 min se zyada atki hain (picked_at < NOW() - INTERVAL '5 minutes'),
+
+   ## SOLUTION — Recovery Job pre-defined time par (e.g. har 5 min) un rows ko detect karta hai jo IN_PROGRESS me pre-defined time se zyada atki hain,
                 
     a) Agar retry_count < max_retries hai, toh row ka status ko PENDING reset karega, retry_count increment karega aur picked_at, picked_by ko NULL reset karega.
 
@@ -1066,6 +1072,58 @@ Q8. Multi - language support (Hindi, English, regional languages) — Design Dec
 
 
 
+    ## SCHEDULED NOTIFICATION WORKER CODE FLOW :
+
+    @Service
+    @RequiredArgsConstructor
+    @Slf4j
+    public class ScheduledNotificationWorker {
+
+       private static final int BATCH_SIZE = 500;
+
+       private final ScheduledNotificationRepository scheduledRepo;
+       private final KafkaTemplate<String, Object> kafkaTemplate;
+
+       @Scheduled(fixedDelay = 60_000)   // har 1 min
+       public void publishDueNotifications() {
+
+          // 1. Atomic claim — multi-instance safe
+          String workerId = "worker-" + UUID.randomUUID();
+          List<ScheduledNotification> claimed = scheduledRepo.claimBatchForPublish(workerId, BATCH_SIZE);
+
+          if (claimed.isEmpty()) return;
+
+          // 2. Publish each row to Kafka
+          for (ScheduledNotification sn : claimed) {
+             try {
+                 BusinessEvent event = buildEvent(sn);
+                 kafkaTemplate.send("business_events", event);
+
+                 // 3. Mark QUEUED after successful publish
+                 scheduledRepo.markQueued(sn.getId());
+
+             } catch (Exception ex) {
+                 log.error("Publish failed for notification {}", sn.getId(), ex);
+                 // Status remains IN_PROGRESS → Recovery Job handles
+             }
+          }
+        }
+
+        private BusinessEvent buildEvent(ScheduledNotification sn) {
+           BusinessEvent e = new BusinessEvent();
+           e.setEventId("evt-" + UUID.randomUUID());
+           e.setTransCode(sn.getTransCode());
+           e.setTransType(sn.getTransType());
+           e.setChannelId(sn.getChannelId());
+           e.setUserId(sn.getUserId());
+           e.setTimestamp(Instant.now());
+           // ... placeholders
+           return e;
+        }
+    }
+
+
+
 campaigns table
 
 ┌──────────────┬───────────────────┬──────────────────────────────┬────────────┬─────────────────────┬─────────────┬──────────────────────┬──────────────────────┬────────────┬──────────────────────┐
@@ -1089,30 +1147,23 @@ campaigns table
 │ offer-101    │ banking-service   │ {segment_ids:[seg-x], ...}   │ FAILED     │ 2026-11-01 09:00:00 │ 3           │ NULL                 │ NULL                 │ NULL       │ SEGMENT_NOT_FOUND    │
 └──────────────┴───────────────────┴──────────────────────────────┴────────────┴─────────────────────┴─────────────┴──────────────────────┴──────────────────────┴────────────┴──────────────────────┘
 
+
+-- Atomic claim ke liye — (status, created_at)
+CREATE INDEX idx_campaigns_status_created 
+ON campaigns (status, created_at);
+
+-- Recovery Job ke liye — (status, last_heartbeat_at)
+CREATE INDEX idx_campaigns_status_heartbeat 
+ON campaigns (status, last_heartbeat_at);
+
+
 ## Status Lifecycle :
 
 - CREATING -> Campaign insert hua, Campaign Inserter Worker ne abhi pick nahi kiya — scheduled_notifications me koi row nahi.
 - PROCESSING -> Worker ne claim kiya, scheduled_notifications me per-user rows insert kar raha hai
 - READY -> Worker ne successfully scheduled_notifications me store kar diya
 - FAILED -> Case 1: Soft Error — Worker Alive, But Exception 
-                    Campaign Inserter Worker ne campaign claim kiya (status PROCESSING), aur ab scheduled_notifications table me per-user rows insert kar raha hai. 
-                    Is beech worker ko koi exception aa gaya — jaise DB connection error, SQL exception, ya segment query fail ho gaya. Lekin worker alive hai 
-                    (crash nahi hua) — matlab wo exception ko handle kar sakta hai. Isliye worker exception ko try/catch block me catch karega, aur campaign 
-                    table me status = FAILED update kar dega, saath me failure_reason bhi set karega (jaise DB_CONNECTION_ERROR, SEGMENT_QUERY_FAILED) taaki root
-                    cause pata chale.
-
             Case 2: Hard Failure — Worker Crash 
-                    Campaign PROCESSING state me hai aur worker beech me hi crash ho gaya — jaise OOM kill, pod crash, node down. Worker mar gaya, isliye wo khud 
-                    kuch nahi kar sakta — na FAILED mark kar sakta, na CREATING pe reset kar sakta. Campign PROCESSING me stuck reh jaati hai. Ab external Recovery 
-                    Job (har 5-10 min pe chalta hai) ise detect karta hai:
-
-                                -- Pichle 30 min ya usse zyada se stuck PROCESSING campaigns
-                                WHERE status = 'PROCESSING' AND processing_started_at < NOW() - INTERVAL '30 minutes';
-                                 
-                   Stuck campaign milne par Recovery Job retry_count ke against max_retries (e.g., 3) check karta hai:
-
-                   → retry_count < max_retries → status = CREATING , retry_count++, processing_started_at = NULL, picked_by = NULL → worker dobara pick kar sakta hai
-                   → retry_count >= max_retries → status = FAILED, failure_reason = 'MAX_RETRIES_EXHAUSTED' → manual intervention chahiye → Ops team investigate karegi ki worker baar-baar kyun crash ho raha hai
 
 
 ## IMPORTANT
@@ -1149,10 +1200,14 @@ scheduled_notifications
 └────┴─────────────┴─────────┴───────────┴───────────┴────────────┴──────────────┴────────────┴────────────┴─────────────┴────────────┘
 
 UNIQUE (campaign_id, user_id)
-INDEX (status, scheduled_at)
 
+-- Scheduler claim ke liye — (status, scheduled_at) 
+CREATE INDEX idx_sched_status_time 
+ON scheduled_notifications (status, scheduled_at);
 
-
+-- Recovery Job ke liye — (status, picked_at) 
+CREATE INDEX idx_sched_status_picked 
+ON scheduled_notifications (status, picked_at);
 
 
 
